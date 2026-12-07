@@ -829,6 +829,309 @@ Events.OnTick.Add(function()
 	end
 end)
 
+-- Repeated actions in batches (ActionBatchSize, 1.3.0). Real queued vanilla actions next to the player:
+-- dirty bandages cleaned at a bucket on the floor, wet T-shirts wrung, sheets ripped with batch crafting
+-- (ISEntityUI.HandcraftStartMultiple). The watcher records every new head of the queue, so a run shows how
+-- many actions the game really started (batches and singles), and when the work was done.
+local function setBatch(n) setOption("ActionBatchSize", n) end
+
+local function countType(fullType)
+	return getPlayer():getInventory():getCountTypeRecurse(fullType)
+end
+
+local function removeAll(fullType)
+	local inv = getPlayer():getInventory()
+	local items = inv:getAllTypeRecurse(fullType)
+	for i = items:size() - 1, 0, -1 do
+		local it = items:get(i)
+		if it:getContainer() then it:getContainer():DoRemoveItem(it) end
+	end
+end
+
+local function bucket()
+	if T.bucketObj and T.bucketObj:getSquare() then
+		local fc = T.bucketItem:getFluidContainer()
+		if fc then
+			fc:Empty()
+			fc:addFluid("Water", 10)
+		end
+		return T.bucketObj
+	end
+	local player = getPlayer()
+	local sq = getCell():getGridSquare(player:getX() + 1, player:getY(), player:getZ())
+	local inv = player:getInventory()
+	local item = inv:AddItem("Base.Bucket")
+	inv:Remove(item)
+	local fc = item:getFluidContainer()
+	if fc then fc:addFluid("Water", 10) end
+	sq:AddWorldInventoryItem(item, 0.5, 0.5, 0)
+	T.bucketItem = item
+	T.bucketObj = item:getWorldItem()
+	return T.bucketObj
+end
+
+local function watchRun(run, doneFn)
+	local player = getPlayer()
+	run.heads, run.batches, run.sizes = 0, 0, {}
+	local last
+	T.batchWatch = function()
+		protect(true)
+		local q = ISTimedActionQueue.getTimedActionQueue(player)
+		local head = q and q.queue and q.queue[1]
+		if head and head ~= last then
+			last = head
+			run.heads = run.heads + 1
+			if head.Type == "ISASMBatchAction" then
+				run.batches = run.batches + 1
+				table.insert(run.sizes, #head:getSubs())
+			else
+				table.insert(run.sizes, 1)
+			end
+		end
+		if run.cancelAt and head and head.action and not run.cancelled and head.action:getJobDelta() >= run.cancelAt then
+			run.cancelled = true
+			run.cancelDelta = head.action:getJobDelta()
+			ISTimedActionQueue.clear(player)
+		end
+		if not run.done and doneFn() then run.done = getTimestampMs() end
+		if not run.ended and (not head) then run.ended = getTimestampMs() end
+	end
+end
+
+function T.batchUnit()
+	protect(true)
+	local player = getPlayer()
+	check("batch option exists", getSandboxOptions():getOptionByName("ActionSpeedMultiplier.ActionBatchSize") ~= nil)
+	check("batch default 10", ASMBatch ~= nil and ASMBatch.size() == 10, ASMBatch and ASMBatch.size())
+	check("batch action class", ISASMBatchAction ~= nil)
+	local n = 0
+	for k, cfg in pairs(ASMBatch.types) do
+		n = n + 1
+		check("batch type class exists " .. k, _G[k] ~= nil)
+		check("batch type params <= 10 " .. k, #cfg.params <= 10)
+	end
+	check("11 batch types", n == 11, n)
+
+	removeAll("Base.BandageDirty")
+	local water = bucket()
+	-- 42.22.2 has no old recipe "Base.Clean Bandage" (bandages are cleaned with craftRecipe CleanBandage), so
+	-- the vanilla ISCleanBandage menu path is unused; a stub recipe drives the class for the batch logic.
+	local recipe = {
+		getResult = function() return { getType = function() return "Base.Bandage" end } end,
+		getTimeToMake = function() return 40 end,
+		getName = function() return "Clean Bandage" end,
+	}
+	local acts = {}
+	local q = { queue = {} }
+	for i = 1, 7 do
+		local it = player:getInventory():AddItem("Base.BandageDirty")
+		local a = ISCleanBandage:new(player, it, water, recipe)
+		acts[i] = a
+		q.queue[i] = a
+	end
+	local cfg = ASMBatch.types.ISCleanBandage
+	local subs = ASMBatch.collect(q, acts[1], cfg, 5)
+	check("collect stops at the batch size", #subs == 5, #subs)
+	local other = ISCleanBandage:new(player, acts[6].item, player, recipe)
+	q.queue[3] = other
+	check("collect stops at a different water object", #ASMBatch.collect(q, acts[1], cfg, 5) == 2)
+	q.queue[3] = acts[3]
+	local b = ASMBatch.build(subs)
+	check("mask: item list, water and recipe fixed", b.mask == "LCC", b.mask)
+	near("batch time = sum of the 5", b:getDuration(), acts[1]:getDuration() * 5)
+	check("batch keeps the original actions", b.subs[3] == acts[3])
+	-- server side: rebuilt from new's parameters only
+	local s = ISASMBatchAction:new(player, b.innerType, b.count, b.mask, b.a1, b.a2, b.a3, b.a4, b.a5, b.a6, b.a7, b.a8, b.a9, b.a10)
+	local ss = s:getSubs()
+	check("server rebuild: 5 actions", #ss == 5, #ss)
+	local same = #ss == 5
+	for i = 1, #ss do
+		if ss[i].item ~= acts[i].item or ss[i].waterObject ~= water or ss[i].Type ~= "ISCleanBandage" then same = false end
+	end
+	check("server rebuild: same items in order, same water", same)
+	near("server rebuild: same time", s:getDuration(), b:getDuration())
+	local bad = ISASMBatchAction:new(player, "ISFooAction", 3, "CCC")
+	check("server refuses unknown inner types", #bad:getSubs() == 0)
+	local big = ISASMBatchAction:new(player, "ISCleanBandage", 500, "CCC", acts[1].item, water, recipe)
+	check("server refuses over 100", #big:getSubs() == 0)
+
+	-- batch crafting: identical actions from one HandcraftLogic
+	local cr = getScriptManager():getCraftRecipe("RipSheets")
+	check("vanilla craft recipe RipSheets", cr ~= nil)
+	if cr then
+		removeAll("Base.Sheet")
+		for _ = 1, 3 do player:getInventory():AddItem("Base.Sheet") end
+		-- as the craft window (ISHandCraftPanel.new): manual input selection on, inputs filled from what is there
+		local logic = HandcraftLogic.new(player, nil, nil)
+		logic:setManualSelectInputs(true)
+		logic:setContainers(ISInventoryPaneContextMenu.getContainers(player))
+		logic:setRecipe(cr)
+		logic:autoPopulateInputs()
+		local hq = { queue = {} }
+		for i = 1, 3 do hq.queue[i] = ISHandcraftAction.FromLogicMultiple(logic) end
+		local hs = ASMBatch.collect(hq, hq.queue[1], ASMBatch.types.ISHandcraftAction, 10)
+		check("craft actions join", #hs == 3, tostring(#hs) .. " " .. tostring(ASMBatch.whyNot(hq.queue[1], hq.queue[2])))
+		if #hs == 3 then
+			local hb = ASMBatch.build(hs)
+			log("craft batch mask", hb.mask)
+			local hr = ISASMBatchAction:new(player, hb.innerType, hb.count, hb.mask, hb.a1, hb.a2, hb.a3, hb.a4, hb.a5, hb.a6, hb.a7, hb.a8, hb.a9, hb.a10)
+			local hrs = hr:getSubs()
+			check("craft server rebuild: 3 actions with the recipe", #hrs == 3 and hrs[3].craftRecipe == cr, #hrs)
+			near("craft batch time = 3 crafts", hb:getDuration(), hs[1]:getDuration() * 3)
+		end
+		removeAll("Base.Sheet")
+	end
+	removeAll("Base.BandageDirty")
+end
+
+-- Batch crafting through the craft window's path (ISEntityUI.HandcraftStartMultiple, then the queue).
+-- recipe "CleanBandage": dirty bandages and a bucket of water in the inventory; "RipSheets": sheets.
+-- n = batch size, qty crafts, m = action speed, cancelAt = job delta of the first batch to cancel at.
+local CRAFTS = {
+	CleanBandage = { input = "Base.BandageDirty", output = "Base.Bandage", per = 1 },
+	RipSheets = { input = "Base.Sheet", output = "Base.RippedSheets", per = 10 },
+}
+
+local function waterBucket()
+	local inv = getPlayer():getInventory()
+	removeAll("Base.Bucket")
+	removeAll("Base.BucketEmpty")
+	local item = inv:AddItem("Base.Bucket")
+	local fc = item and item:getFluidContainer()
+	if fc then fc:Empty(); fc:addFluid("Water", 10) end
+	T.waterItem = item
+	return item
+end
+
+function T.craftStart(key, recipeName, n, qty, m, cancelAt)
+	protect(true)
+	local player = getPlayer()
+	local c = CRAFTS[recipeName]
+	removeAll(c.input)
+	removeAll(c.output)
+	T.waterItem = nil
+	if recipeName == "CleanBandage" then waterBucket() end
+	setBatch(n)
+	setActionMultiplier(m or 20)
+	for _ = 1, qty do player:getInventory():AddItem(c.input) end
+	local logic = HandcraftLogic.new(player, nil, nil)
+	logic:setManualSelectInputs(true)
+	logic:setContainers(ISInventoryPaneContextMenu.getContainers(player))
+	logic:setRecipe(getScriptManager():getCraftRecipe(recipeName))
+	logic:autoPopulateInputs()
+	local run = { key = key, recipe = recipeName, n = n, count = qty, start = getTimestampMs(), cancelAt = cancelAt,
+		heads = 0, batches = 0, sizes = {} }
+	run.water0 = T.waterItem and T.waterItem:getFluidContainer() and T.waterItem:getFluidContainer():getAmount()
+	T.batchRuns = T.batchRuns or {}
+	T.batchRuns[key] = run
+	local acts = ISEntityUI.HandcraftStartMultiple(player, logic, false, qty, true)
+	run.queued = acts and #acts or 0
+	watchRun(run, function() return countType(c.input) == 0 end)
+	log("craft queued", key, recipeName, "batch", n, "qty", qty, "m", m or 20, "actions", run.queued)
+end
+
+function T.craftCheck(key)
+	local run = T.batchRuns and T.batchRuns[key]
+	T.batchWatch = nil
+	if not run then check("craft run " .. key .. " started", false) return end
+	local c = CRAFTS[run.recipe]
+	local left, made = countType(c.input), countType(c.output)
+	local done = run.count - left
+	log("craft run", key, "heads", run.heads, "batches", run.batches, "sizes", table.concat(run.sizes, ","),
+		"inputs left", left, "outputs", made)
+	check("craft: queued " .. run.count .. " actions " .. key, run.queued == run.count, run.queued)
+	check("craft: outputs match the inputs used " .. key, made == done * c.per, made .. " for " .. done)
+	if run.water0 then
+		local used = run.water0 - T.waterItem:getFluidContainer():getAmount()
+		near("craft: 0.5 water per bandage " .. key, used, 0.5 * done, 0.02)
+	end
+	if run.cancelAt then
+		local want = run.cancelDelta and math.floor(run.cancelDelta * math.min(run.n, run.count) + 1e-6) or -1
+		check("cancel: crafts whose share had passed are done (+-1) " .. key,
+			run.cancelled and math.abs(done - want) <= 1,
+			"done=" .. done .. " want=" .. want .. " delta=" .. tostring(run.cancelDelta))
+		check("cancel: nothing done after the cancel " .. key, done <= math.min(run.n, run.count), done)
+	else
+		check("craft: all done " .. key, left == 0, left)
+		local wantHeads = run.n > 1 and math.ceil(run.count / run.n) or run.count
+		check("craft: actions started " .. key, run.heads == wantHeads, run.heads .. " want " .. wantHeads)
+		if run.done then run.ms = run.done - run.start; log("craft run took ms", key, run.ms) end
+	end
+	removeAll(c.input)
+	removeAll(c.output)
+	setBatch(10)
+	setActionMultiplier(20)
+end
+
+function T.craftCompare(batched, single)
+	local b, s = T.batchRuns and T.batchRuns[batched], T.batchRuns and T.batchRuns[single]
+	if b and s and b.ms and s.ms then
+		log("craft real time batched / one by one", b.ms, s.ms, b.ms / math.max(1, s.ms))
+		check("batched crafts not slower than one by one (+10%)", b.ms <= s.ms * 1.1, b.ms .. " vs " .. s.ms)
+	else
+		check("both craft runs finished", false)
+	end
+end
+
+function T.wringStart(n, count)
+	protect(true)
+	local player = getPlayer()
+	removeAll("Base.Tshirt_DefaultTEXTURE")
+	setBatch(n)
+	local run = { key = "wring", n = n, count = count, start = getTimestampMs() }
+	T.batchRuns = T.batchRuns or {}
+	T.batchRuns.wring = run
+	local items = {}
+	for i = 1, count do
+		local it = player:getInventory():AddItem("Base.Tshirt_DefaultTEXTURE")
+		it:setWetness(100)
+		items[i] = it
+		ISTimedActionQueue.add(ISWringClothing:new(player, it))
+	end
+	run.items = items
+	watchRun(run, function()
+		for _, it in ipairs(items) do if it:getWetness() > 10 then return false end end
+		return true
+	end)
+	log("wring queued batch", n, "count", count)
+end
+
+function T.wringCheck()
+	local run = T.batchRuns and T.batchRuns.wring
+	T.batchWatch = nil
+	if not run then check("wring run started", false) return end
+	local wet = 0
+	for _, it in ipairs(run.items) do if it:getWetness() > 10 then wet = wet + 1 end end
+	log("wring run heads", run.heads, "sizes", table.concat(run.sizes, ","))
+	check("wring: all wrung", wet == 0, wet)
+	check("wring: actions started", run.heads == math.ceil(run.count / run.n), run.heads)
+	removeAll("Base.Tshirt_DefaultTEXTURE")
+	setBatch(10)
+end
+
+function T.batchCleanup()
+	T.batchWatch = nil
+	if T.bucketObj and T.bucketObj:getSquare() then
+		local sq = T.bucketObj:getSquare()
+		pcall(function() sq:transmitRemoveItemFromSquare(T.bucketObj) end)
+		pcall(function() sq:getWorldObjects():remove(T.bucketObj); sq:getObjects():remove(T.bucketObj) end)
+	end
+	T.bucketObj, T.bucketItem = nil, nil
+	removeAll("Base.Bucket")
+	T.waterItem = nil
+	setBatch(10)
+	setActionMultiplier(20)
+	protect(false)
+	check("batch: protection off", not getPlayer():isGodMod())
+end
+
+Events.OnTick.Add(function()
+	if T.batchWatch then
+		local ok, err = pcall(T.batchWatch)
+		if not ok then log("batch watch failed", err); T.batchWatch = nil end
+	end
+end)
+
 function T.summary()
 	log("summary pass", T.pass, "fail", T.fail)
 end
