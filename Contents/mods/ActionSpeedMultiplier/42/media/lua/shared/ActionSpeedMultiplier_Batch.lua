@@ -318,6 +318,69 @@ function ISASMBatchAction:waitToStart()
 	return s ~= nil and s:waitToStart()
 end
 
+-- One gauge for the whole batch: vanilla raises each item's inventory progress bar only while its own action
+-- runs, so the bars of a batch fill one after another. Here every item of the batch that is not done yet
+-- shows the batch's progress, from the start. Display only: each inner action's own getJobDelta (its share)
+-- is unchanged. Items are read from the inner action's new() parameters: an item, a list of items, or a
+-- table of lists (ISHandcraftAction.manualInputs: a craft queued from the craft window has no `items` until
+-- its own start()).
+local function visitItems(v, fn, depth)
+	local t = type(v)
+	if v == nil or t == "number" or t == "string" or t == "boolean" or t == "function" then return end
+	if t == "table" then
+		if depth > 0 then
+			for _, x in pairs(v) do visitItems(x, fn, depth - 1) end
+		end
+	elseif instanceof(v, "InventoryItem") then
+		fn(v)
+	elseif instanceof(v, "ArrayList") then
+		for i = 0, v:size() - 1 do
+			local it = v:get(i)
+			if it ~= nil and instanceof(it, "InventoryItem") then fn(it) end
+		end
+	end
+end
+
+local function eachItem(s, cfg, fn)
+	for _, p in ipairs(cfg.params) do visitItems(rawget(s, p), fn, 1) end
+end
+
+-- Sets the gauge of every inner action's items that has not ended to `delta` (nil: the batch's progress).
+local function showProgress(self, delta)
+	if isServer() or not self.subs then return end
+	local cfg = B.types[self.subs[1] and self.subs[1].Type]
+	if not cfg then return end
+	local d = delta or (self.action and self.action:getJobDelta()) or 0
+	local ended = self.ended or {}
+	local begun = self.begun or {}
+	local ok, err = pcall(function()
+		for k, s in ipairs(self.subs) do
+			if not ended[k] and not s._ASM_skipped then
+				local typed = begun[k] or s._ASM_typed
+				eachItem(s, cfg, function(it)
+					-- an action that has not begun has not named its job yet: the first one's name
+					if not typed and self._jobType then it:setJobType(self._jobType) end
+					it:setJobDelta(d)
+				end)
+				s._ASM_typed = true
+			end
+		end
+	end)
+	if not ok then print("[ActionSpeedMultiplier] batch gauge failed: " .. tostring(err)) end
+end
+B.showProgress = showProgress
+
+-- The batch is over (done or cancelled): no item of it keeps a raised gauge. Covers actions that never ran,
+-- skipped ones, and classes whose vanilla perform does not touch the gauge (clothing repair: needle, thread).
+local function clearGauges(self)
+	if isServer() or not self.subs then return end
+	local cfg = B.types[self.subs[1] and self.subs[1].Type]
+	if not cfg then return end
+	for _, s in ipairs(self.subs) do
+		pcall(eachItem, s, cfg, function(it) it:setJobDelta(0.0) end)
+	end
+end
+
 -- Inner action k begins (client / single player): its own progress, then its vanilla start(). A start()
 -- that calls stop() (nothing to do) marks the inner action as skipped instead of ending the batch.
 local function beginSub(self, k)
@@ -361,6 +424,16 @@ function ISASMBatchAction:start()
 	self.cur, self.begun, self.ended = 1, {}, {}
 	self:shares()
 	beginSub(self, 1)
+	-- the job name the first action gave its item, for the items of the actions still waiting
+	self._jobType = nil
+	local head = self.subs[1]
+	local cfg = head and B.types[head.Type]
+	if cfg and not isServer() then
+		pcall(eachItem, head, cfg, function(it)
+			if not self._jobType then self._jobType = it:getJobType() end
+		end)
+	end
+	showProgress(self)
 end
 
 function ISASMBatchAction:update()
@@ -375,6 +448,7 @@ function ISASMBatchAction:update()
 	end
 	local s = subs[self.cur]
 	if s and not s._ASM_skipped then quietly("update", s.update, s) end
+	showProgress(self, d)
 end
 
 function ISASMBatchAction:animEvent(event, parameter)
@@ -394,6 +468,7 @@ function ISASMBatchAction:stop()
 	local subs = link(self)
 	local s = self.begun and subs[self.cur or 1]
 	if s and not (self.ended and self.ended[self.cur]) then quietly("stop", s.stop, s) end
+	clearGauges(self)
 	ISBaseTimedAction.stop(self)
 end
 
@@ -405,6 +480,7 @@ function ISASMBatchAction:perform()
 		beginSub(self, k)
 		endSub(self, k)
 	end
+	clearGauges(self)
 	ISBaseTimedAction.perform(self)
 end
 

@@ -1,5 +1,5 @@
 # ActionSpeedMultiplier: vanilla dependencies (format: _guide/README.md "9. 게임 업데이트 대응")
-# checked: 42.22.2 (1.3.0 batches: pzt 2026-12-08 single player, changed steps fails=0 (crafts, cancel, wring; wash/fuel/item slots/patches/place all not run in game); 1.2.0: pzt 2026-11-15 single player, one client, 97 PASS incl. mpFold and mpServerTimes; 1.2.1: pzt 2026-11-20 single player, changed scenarios, 48 PASS incl. ISHutchGrabEgg at 1x/20x/100x; ISMilkAnimal, ISGiveWaterToAnimal, ISAddWaterToTrough not run in game; multiplayer not tested)
+# checked: 42.22.2 (1.3.1 batch gauges: pzt 2026-12-10 single player, batch steps fails=0 (crafts, cancel, rip, wring; repair/patch gauges not run in game); 1.3.0 batches: pzt 2026-12-08 single player, changed steps fails=0 (crafts, cancel, wring; wash/fuel/item slots/patches/place all not run in game); 1.2.0: pzt 2026-11-15 single player, one client, 97 PASS incl. mpFold and mpServerTimes; 1.2.1: pzt 2026-11-20 single player, changed scenarios, 48 PASS incl. ISHutchGrabEgg at 1x/20x/100x; ISMilkAnimal, ISGiveWaterToAnimal, ISAddWaterToTrough not run in game; multiplayer not tested)
 #
 # Java: java/src/main/java/talkinghand/actionspeedmultiplier (Patches.java, Speed.java, LuaApi.java).
 #
@@ -59,3 +59,5 @@ assume	checkQueueList copies each merged transfer action's maxTime into queueLis
 assume	maxTime 0 means instant (favourites, TradeUI), 1 means the debug "timed action instant", -1 means endless/server-timed	left alone
 sandbox	ActionSpeedMultiplier.ActionSpeed	own option, double 0.1-100, default 20.0; Lua reads SandboxVars
 sandbox	ActionSpeedMultiplier.TransferSpeed	own option, double 0.1-100, default 20.0; Lua reads SandboxVars, Java reads SandboxOptions
+lua-call	InventoryItem:setJobDelta / setJobType / getJobType	ActionSpeedMultiplier_Batch.lua showProgress (1.3.1): every item of a batch that is not done shows the batch progress; items read from the inner action new() parameters (InventoryItem, ArrayList, or a table of ArrayLists)
+assume	ISHandcraftAction.manualInputs is a table {input index -> ArrayList of InventoryItem} and items is nil until start() for crafts queued from the craft window	shared/TimedActions/ISHandcraftAction.lua:104-129, 395-417; only the gauge of waiting crafts depends on it (pzt 2026-12-10 single player: bandage3, cancel, rip, wring fails=0)

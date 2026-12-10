@@ -870,6 +870,22 @@ local function bucket()
 	return T.bucketObj
 end
 
+-- After a run with batches: the gauges moved together, and none is left raised.
+local function gaugeChecks(name, run, leftItems)
+	if not run.batches or run.batches == 0 then return end
+	check("gauge: every unfinished item shows the batch progress " .. name,
+		(run.gaugeN or 0) > 0 and (run.gaugeBad or 0) == 0,
+		"samples=" .. tostring(run.gaugeN) .. " off=" .. tostring(run.gaugeBad) .. " first " .. tostring(run.gaugeBadAt))
+	local multi = false
+	for _, n in ipairs(run.sizes or {}) do if n > 1 then multi = true end end
+	if multi then
+		check("gauge: items still waiting rise too " .. name, (run.gaugeWaiting or 0) > 0, run.gaugeWaiting)
+	end
+	local raised = 0
+	for _, it in ipairs(leftItems or {}) do if it:getJobDelta() > 0 then raised = raised + 1 end end
+	check("gauge: none left raised " .. name, raised == 0, raised)
+end
+
 local function watchRun(run, doneFn)
 	local player = getPlayer()
 	run.heads, run.batches, run.sizes = 0, 0, {}
@@ -886,6 +902,42 @@ local function watchRun(run, doneFn)
 				table.insert(run.sizes, #head:getSubs())
 			else
 				table.insert(run.sizes, 1)
+			end
+		end
+		-- one gauge per batch: every item of an inner action that has not ended shows the batch's progress
+		if head and head.Type == "ISASMBatchAction" and head.action and head.begun and head.subs then
+			local d = head.action:getJobDelta()
+			local cfg = ASMBatch.types[head.innerType]
+			for k, s in ipairs(head.subs) do
+				if cfg and not head.ended[k] and not s._ASM_skipped then
+					for _, p in ipairs(cfg.params) do
+						local v = rawget(s, p)
+						local list = {}
+						local function take(x)
+							if x == nil or type(x) ~= "userdata" then return end
+							if instanceof(x, "InventoryItem") then table.insert(list, x)
+							elseif instanceof(x, "ArrayList") then
+								for i = 0, x:size() - 1 do
+									if instanceof(x:get(i), "InventoryItem") then table.insert(list, x:get(i)) end
+								end
+							end
+						end
+						if type(v) == "table" then
+							for _, x in pairs(v) do take(x) end
+						else
+							take(v)
+						end
+						for _, it in ipairs(list) do
+							local g = it:getJobDelta()
+							run.gaugeN = (run.gaugeN or 0) + 1
+							if math.abs(g - d) > 0.05 then
+								run.gaugeBad = (run.gaugeBad or 0) + 1
+								run.gaugeBadAt = run.gaugeBadAt or ("sub " .. k .. " item " .. g .. " batch " .. d)
+							end
+							if not head.begun[k] and g > (run.gaugeWaiting or 0) then run.gaugeWaiting = g end
+						end
+					end
+				end
 			end
 		end
 		if run.cancelAt and head and head.action and not run.cancelled and head.action:getJobDelta() >= run.cancelAt then
@@ -1041,6 +1093,14 @@ function T.craftCheck(key)
 		"inputs left", left, "outputs", made)
 	check("craft: queued " .. run.count .. " actions " .. key, run.queued == run.count, run.queued)
 	check("craft: outputs match the inputs used " .. key, made == done * c.per, made .. " for " .. done)
+	do
+		local leftItems = {}
+		local all = getPlayer():getInventory():getItems()
+		for i = 0, all:size() - 1 do
+			if all:get(i):getFullType() == c.input then table.insert(leftItems, all:get(i)) end
+		end
+		gaugeChecks(key, run, leftItems)
+	end
 	if run.water0 then
 		local used = run.water0 - T.waterItem:getFluidContainer():getAmount()
 		near("craft: 0.5 water per bandage " .. key, used, 0.5 * done, 0.02)
@@ -1104,6 +1164,7 @@ function T.wringCheck()
 	for _, it in ipairs(run.items) do if it:getWetness() > 10 then wet = wet + 1 end end
 	log("wring run heads", run.heads, "sizes", table.concat(run.sizes, ","))
 	check("wring: all wrung", wet == 0, wet)
+	gaugeChecks("wring", run, run.items)
 	check("wring: actions started", run.heads == math.ceil(run.count / run.n), run.heads)
 	removeAll("Base.Tshirt_DefaultTEXTURE")
 	setBatch(10)
