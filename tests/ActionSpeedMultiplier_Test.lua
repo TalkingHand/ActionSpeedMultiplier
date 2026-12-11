@@ -1193,6 +1193,533 @@ Events.OnTick.Add(function()
 	end
 end)
 
+-- Reloading (1.3.2). Reload actions return -1 from getDuration: in single player the animation sets the pace
+-- (m_SpeedScale = character variable ReloadSpeed), on a server serverStart's emulateAnimEvent periods
+-- (base ms / ReloadSpeed). The mod multiplies ReloadSpeed after initVars of the four loading actions;
+-- racking stays vanilla. Real runs: bullets into a 9mm magazine, a magazine into an empty pistol, shells into
+-- an empty pump shotgun, at 1x and 20x (real time compared), and 15 bullets at 100x (the loop clock fix).
+local function reloadSpeedNow() return getPlayer():getVariableFloat("ReloadSpeed", 1.0) end
+
+local function vanillaReloadSpeed(rack)
+	-- the vanilla function, not wrapped: what the game sets before the mod multiplies
+	ISReloadWeaponAction.setReloadSpeed(getPlayer(), rack)
+	return reloadSpeedNow()
+end
+
+local RELOAD_ITEMS = { "Base.Pistol", "Base.Shotgun", "Base.9mmClip", "Base.Bullets9mm", "Base.ShotgunShells" }
+
+local function reloadClear()
+	local p = getPlayer()
+	p:setPrimaryHandItem(nil)
+	p:setSecondaryHandItem(nil)
+	for _, t in ipairs(RELOAD_ITEMS) do removeAll(t) end
+	T.reloadGun, T.reloadMag = nil, nil
+end
+
+local function emptyGun(fullType)
+	local p = getPlayer()
+	local gun = p:getInventory():AddItem(fullType)
+	gun:setCurrentAmmoCount(0)
+	gun:setRoundChambered(false)
+	gun:setSpentRoundChambered(false)
+	gun:setSpentRoundCount(0)
+	gun:setJammed(false)
+	if gun.setContainsClip then gun:setContainsClip(false) end
+	p:setPrimaryHandItem(gun)
+	if fullType == "Base.Shotgun" then p:setSecondaryHandItem(gun) end
+	return gun
+end
+
+local function addRounds(fullType, n)
+	local inv = getPlayer():getInventory()
+	for _ = 1, n do inv:AddItem(fullType) end
+end
+
+-- every emulateAnimEvent/Once period serverStart sets, by event name
+local function serverPeriods(a)
+	local saved, savedOnce = emulateAnimEvent, emulateAnimEventOnce
+	local periods = {}
+	emulateAnimEvent = function(_, p, ev) periods[ev] = p end
+	emulateAnimEventOnce = function(_, p, ev) periods[ev] = p end
+	local ok, err = pcall(a.serverStart, a)
+	emulateAnimEvent, emulateAnimEventOnce = saved, savedOnce
+	if not ok then log("serverStart failed", err) end
+	return periods
+end
+
+function T.reloadUnit()
+	protect(true)
+	reloadClear()
+	local p = getPlayer()
+	local pistol = emptyGun("Base.Pistol")
+	local mag = p:getInventory():AddItem("Base.9mmClip")
+	addRounds("Base.Bullets9mm", 5)
+	for _, name in ipairs(ActionSpeedMultiplierLua.RELOAD_TYPES) do
+		check("reload: initVars wrapped " .. name, _G[name] ~= nil and _G[name]._ASM_reloadWrapped == true)
+	end
+	check("reload: seven reload classes listed", #ActionSpeedMultiplierLua.RELOAD_TYPES == 7)
+
+	setActionMultiplier(20)
+	local v = vanillaReloadSpeed(false)
+	local vr = vanillaReloadSpeed(true)
+	log("vanilla ReloadSpeed load", v, "rack", vr)
+	local actions = {
+		ISInsertMagazine = ISInsertMagazine:new(p, pistol, mag),
+		ISLoadBulletsInMagazine = ISLoadBulletsInMagazine:new(p, mag, 5),
+		ISUnloadBulletsFromMagazine = ISUnloadBulletsFromMagazine:new(p, mag),
+		ISReloadWeaponAction = ISReloadWeaponAction:new(p, pistol),
+		ISEjectMagazine = ISEjectMagazine:new(p, pistol),
+		ISUnloadBulletsFromFirearm = ISUnloadBulletsFromFirearm:new(p, pistol),
+	}
+	for name, a in pairs(actions) do
+		vanillaReloadSpeed(false)
+		a:initVars()
+		near("reload: " .. name .. " ReloadSpeed x20", reloadSpeedNow(), v * 20)
+		vanillaReloadSpeed(false)
+		a:initVars()
+		near("reload: " .. name .. " initVars twice is still x20 (set afresh)", reloadSpeedNow(), v * 20)
+	end
+	ISRackFirearm:new(p, pistol):initVars()
+	near("reload: racking ReloadSpeed = vanilla rack x20", reloadSpeedNow(), vr * 20)
+
+	setActionMultiplier(1)
+	ISInsertMagazine:new(p, pistol, mag):initVars()
+	near("reload: x1 = vanilla ReloadSpeed", reloadSpeedNow(), v)
+
+	-- server periods (no server here: serverStart with the emulators swapped out)
+	setActionMultiplier(20)
+	local per = serverPeriods(ISLoadBulletsInMagazine:new(p, mag, 5))
+	near("reload: server bullet period 500 ms / (vanilla x20)", per.InsertBullet, 500 / (v * 20))
+	near("reload: server loadFinished period 550 ms / (vanilla x20)", per.loadFinished, 550 / (v * 20))
+	per = serverPeriods(ISInsertMagazine:new(p, pistol, mag))
+	near("reload: server insert magazine 1500 ms / (vanilla x20)", per.loadFinished, 1500 / (v * 20))
+	per = serverPeriods(ISEjectMagazine:new(p, pistol))
+	near("reload: server eject magazine 1200 ms / (vanilla x20)", per.unloadFinished, 1200 / (v * 20))
+	per = serverPeriods(ISRackFirearm:new(p, pistol))
+	near("reload: server rack (handgun) 1200 ms / (vanilla rack x20)", per.rackingFinished, 1200 / (vr * 20))
+	setActionMultiplier(1)
+	per = serverPeriods(ISLoadBulletsInMagazine:new(p, mag, 5))
+	near("reload: server bullet period x1 = vanilla 500 ms / vanilla", per.InsertBullet, 500 / v)
+
+	-- loop clock: one frame covering a whole loop must clear loadedThisLoop (vanilla misses it)
+	local delta = p:getAnimationTimeDelta()
+	if delta > 0 then
+		local a = ISLoadBulletsInMagazine:new(p, mag, 5)
+		a.updateLoadBulletsTime, a.loadedThisLoop = 0.3, true
+		p:setVariable("ReloadSpeed", 1.0 / delta + 0.2 / delta) -- step 1.2: lands at 0.5, past 0.3
+		a:updateLoadingTime()
+		check("reload: a step over a whole loop clears loadedThisLoop", a.loadedThisLoop == false, "time " .. tostring(a.updateLoadBulletsTime))
+		a.updateLoadBulletsTime, a.loadedThisLoop = 0.3, true
+		p:setVariable("ReloadSpeed", 0.1 / delta) -- step 0.1: same loop
+		a:updateLoadingTime()
+		check("reload: a small step keeps loadedThisLoop", a.loadedThisLoop == true)
+		local u = ISUnloadBulletsFromMagazine:new(p, mag)
+		u.updateLoadBulletsTime, u.unloadedThisLoop = 0.3, true
+		p:setVariable("ReloadSpeed", 1.2 / delta)
+		u:updateLoadingTime()
+		check("reload: unload loop clock too", u.unloadedThisLoop == false)
+	else
+		check("reload: animation time delta > 0 for the loop clock check", false, delta)
+	end
+	vanillaReloadSpeed(false)
+	setActionMultiplier(20)
+	reloadClear()
+end
+
+-- kind: "mag" (n bullets into an empty 9mm magazine), "insert" (full magazine into an empty pistol),
+-- "shells" (n shells into an empty shotgun), "rkey" (R key on a pistol holding an empty magazine, a full one in
+-- the inventory: eject, insert, rack). done = the rounds are in (rkey: also chambered); ended = the queue is
+-- empty (insert and shells are followed by a rack).
+function T.reloadStart(kind, m, n)
+	protect(true)
+	reloadClear()
+	local p = getPlayer()
+	setActionMultiplier(m)
+	local a, doneFn
+	if kind == "mag" then
+		local mag = p:getInventory():AddItem("Base.9mmClip")
+		mag:setCurrentAmmoCount(0)
+		addRounds("Base.Bullets9mm", n)
+		a = ISLoadBulletsInMagazine:new(p, mag, n)
+		doneFn = function() return mag:getCurrentAmmoCount() >= n end
+		T.reloadMag = mag
+	elseif kind == "insert" then
+		local gun = emptyGun("Base.Pistol")
+		local mag = p:getInventory():AddItem("Base.9mmClip")
+		mag:setCurrentAmmoCount(n)
+		a = ISInsertMagazine:new(p, gun, mag)
+		doneFn = function() return gun:isContainsClip() end
+		T.reloadGun = gun
+	elseif kind == "rkey" then
+		-- R key (BeginAutomaticReload): eject the empty magazine, insert the full one, rack; measured to the end
+		local gun = emptyGun("Base.Pistol")
+		gun:setContainsClip(true)
+		local mag = p:getInventory():AddItem("Base.9mmClip")
+		mag:setCurrentAmmoCount(n)
+		T.reloadGun = gun
+		doneFn = function() return gun:isContainsClip() and gun:isRoundChambered() and gun:getCurrentAmmoCount() >= n - 1 end
+	else
+		local gun = emptyGun("Base.Shotgun")
+		addRounds("Base.ShotgunShells", n)
+		a = ISReloadWeaponAction:new(p, gun)
+		doneFn = function() return gun:getCurrentAmmoCount() >= n end
+		T.reloadGun = gun
+	end
+	T.reloadRuns = T.reloadRuns or {}
+	local key = kind .. m
+	local run = { kind = kind, m = m, n = n, start = getTimestampMs() }
+	T.reloadRuns[key] = run
+	if a then
+		ISTimedActionQueue.add(a)
+	else
+		ISReloadWeaponAction.BeginAutomaticReload(p, T.reloadGun)
+	end
+	T.reloadWatch = function()
+		protect(true)
+		if not run.done and doneFn() then run.done = getTimestampMs() end
+		local q = ISTimedActionQueue.getTimedActionQueue(p)
+		if not run.ended and (not q or not q.queue or #q.queue == 0) then run.ended = getTimestampMs() end
+		if run.ended and not run.speed then run.speed = reloadSpeedNow() end
+	end
+	log("reload queued", key, "rounds", n)
+end
+
+function T.reloadCheck(kind, m)
+	T.reloadWatch = nil
+	local key = kind .. m
+	local run = T.reloadRuns and T.reloadRuns[key]
+	if not run then check("reload run " .. key .. " started", false) return end
+	check("reload " .. key .. ": rounds in", run.done ~= nil)
+	check("reload " .. key .. ": queue empty (action ended, no stall)", run.ended ~= nil)
+	if run.done then
+		run.ms = run.done - run.start
+		log("reload took ms", key, run.ms, "rounds", run.n, "queue empty after ms", run.ended and (run.ended - run.start))
+	end
+	ISTimedActionQueue.clear(getPlayer())
+	reloadClear()
+	setActionMultiplier(20)
+end
+
+function T.reloadCompare(kind, minRatio, toEnd)
+	local slow, fast = T.reloadRuns and T.reloadRuns[kind .. 1], T.reloadRuns and T.reloadRuns[kind .. 20]
+	if toEnd and slow and fast and slow.ended and fast.ended then
+		-- the whole queue (with its rack)
+		local ratio = (slow.ended - slow.start) / math.max(1, fast.ended - fast.start)
+		log("reload real time ratio to queue end", kind, "m=1 / m=20", ratio, "ms", slow.ended - slow.start, fast.ended - fast.start)
+		check("reload " .. kind .. ": whole queue m=20 at least " .. minRatio .. "x faster", ratio >= minRatio, ratio)
+	elseif slow and fast and slow.ms and fast.ms then
+		local ratio = slow.ms / math.max(1, fast.ms)
+		log("reload real time ratio", kind, "m=1 / m=20", ratio, "ms", slow.ms, fast.ms)
+		check("reload " .. kind .. ": m=20 at least " .. minRatio .. "x faster in real time", ratio >= minRatio, ratio)
+	else
+		check("reload " .. kind .. ": both runs finished", false)
+	end
+end
+
+function T.reloadCleanup()
+	T.reloadWatch = nil
+	ISTimedActionQueue.clear(getPlayer())
+	reloadClear()
+	setActionMultiplier(20)
+	vanillaReloadSpeed(false)
+	protect(false)
+	check("reload: protection off", not getPlayer():isGodMod())
+end
+
+Events.OnTick.Add(function()
+	if T.reloadWatch then
+		local ok, err = pcall(T.reloadWatch)
+		if not ok then log("reload watch failed", err); T.reloadWatch = nil end
+	end
+end)
+
+-- Other actions (1.3.2, ActionSpeedMultiplier_Actions.lua and the BuildAction patch). Unit checks call the
+-- wrapped functions with stubs where the vanilla code would need a real tree, door, vehicle or server; real
+-- queued runs: towel drying and hutch floor cleaning at 1x / 20x (and 20x without the clock fix, the cause).
+function T.otherUnit()
+	protect(true)
+	local p = getPlayer()
+	local inv = p:getInventory()
+	local A = ActionSpeedMultiplierLua
+
+	-- Java: server build time (BuildAction.getDuration) divided by ActionSpeed
+	setActionMultiplier(20)
+	local item = setmetatable({}, { Type = "ISWoodenWall" })
+	local vanillaMs = ActionSpeedMultiplier.buildDuration(p, item, true)
+	local patchedMs = ActionSpeedMultiplier.buildDuration(p, item, false)
+	check("build: vanilla server build time read", vanillaMs > 20, vanillaMs)
+	near("build: server build time / 20", patchedMs, math.max(20, vanillaMs / 20))
+	setActionMultiplier(1)
+	near("build: x1 = vanilla", ActionSpeedMultiplier.buildDuration(p, item, false), vanillaMs)
+	setActionMultiplier(20)
+	log("build ms vanilla", vanillaMs, "patched", patchedMs, "applied", ActionSpeedMultiplier.buildApplied())
+
+	-- towel clock (useDelay) divided with the time
+	local towel = inv:AddItem("Base.BathTowel")
+	local d = ISDryMyself:new(p, towel)
+	local delay = d.useDelay
+	d:adjustMaxTime(d.maxTime)
+	near("towel: useDelay / 20", d.useDelay, delay / 20)
+	inv:Remove(towel)
+
+	-- repeats: m per event, fractions carried
+	local seq = {}
+	setActionMultiplier(2.5)
+	local o = {}
+	for i = 1, 4 do seq[i] = A.repeats(o) end
+	check("repeats x2.5 = 2,3,2,3", table.concat(seq, ",") == "2,3,2,3", table.concat(seq, ","))
+	setActionMultiplier(0.5)
+	o = {}
+	for i = 1, 4 do seq[i] = A.repeats(o) end
+	check("repeats x0.5 = 0,1,0,1", table.concat(seq, ",") == "0,1,0,1", table.concat(seq, ","))
+
+	-- kindling: the campfire is left to vanilla (it queues its own next attempt); a BBQ attempt that ends unlit
+	-- queues the next one when the time was divided
+	setActionMultiplier(20)
+	check("kindling: campfire not wrapped (no roll change)", ISLightFromKindle == nil or ISLightFromKindle._ASM_w_rolls == nil)
+	check("kindling: BBQ retry wrapped", ISBBQLightFromKindle._ASM_w_retry == true)
+	local plank = inv:AddItem("Base.Plank")
+	local stick = inv:AddItem("Base.TreeBranch2")
+	local bbqState = { lit = false, fuel = true }
+	local bbq = { getObjectIndex = function() return 3 end, isLit = function() return bbqState.lit end,
+		hasFuel = function() return bbqState.fuel end }
+	local function bbqPerform(scaled, item)
+		local queued = {}
+		local savedPerform, savedAdd = ISBaseTimedAction.perform, ISTimedActionQueue.add
+		ISBaseTimedAction.perform = function() end
+		ISTimedActionQueue.add = function(x) queued[#queued + 1] = x end
+		local a = ISBBQLightFromKindle:new(p, plank, item, bbq)
+		a._ASM_clocksScaled = scaled or nil
+		local ok, err = pcall(function() a:perform() end)
+		ISBaseTimedAction.perform, ISTimedActionQueue.add = savedPerform, savedAdd
+		if not ok then log("bbq perform failed", err) end
+		return queued
+	end
+	local q = bbqPerform(true, stick)
+	check("kindling: BBQ unlit, sped up -> next attempt queued", #q == 1 and q[1].Type == "ISBBQLightFromKindle"
+		and q[1].item == stick and q[1].plank == plank and q[1].bbq == bbq, #q)
+	check("kindling: BBQ vanilla speed -> nothing queued (vanilla)", #bbqPerform(false, stick) == 0)
+	bbqState.lit = true
+	check("kindling: BBQ lit -> nothing queued", #bbqPerform(true, stick) == 0)
+	bbqState.lit, bbqState.fuel = false, false
+	check("kindling: BBQ without fuel -> nothing queued", #bbqPerform(true, stick) == 0)
+	bbqState.fuel = true
+	inv:Remove(stick)
+	inv:Remove(plank)
+
+	-- crowbar: m attempts per event while "struggle", stops at success
+	local stub = { forceSucceeded = function() end, forceStopped = function() end }
+	local savedState = ForceOpenState
+	ForceOpenState = { instance = function() return stub end }
+	-- ISBaseTimedAction.new sets cls.__index; these stubs skip new
+	local function inst(cls, fields) cls.__index = cls; return setmetatable(fields, cls) end
+	local fo = inst(ISForceOpen, { character = p })
+	fo.forceComplete = function() end
+	fo.forceStop = function() end
+	local attempts = 0
+	fo.attempt = function() attempts = attempts + 1; return "struggle" end
+	fo:animEvent("ForceOpenAttempt")
+	check("crowbar x20: 20 attempts in one event", attempts == 20, attempts)
+	attempts = 0
+	fo.attempt = function() attempts = attempts + 1; return attempts >= 3 and "success" or "struggle" end
+	fo:animEvent("ForceOpenAttempt")
+	check("crowbar x20: stops at the success", attempts == 3, attempts)
+	setActionMultiplier(1)
+	attempts = 0
+	fo.attempt = function() attempts = attempts + 1; return "struggle" end
+	fo:animEvent("ForceOpenAttempt")
+	check("crowbar x1: one attempt", attempts == 1, attempts)
+	ForceOpenState = savedState
+	setActionMultiplier(20)
+
+	-- tree: m hits per event, stops when the tree is down
+	local axe = inv:AddItem("Base.Axe")
+	local hitsOnTree = 0
+	local tree = {
+		WeaponHit = function() hitsOnTree = hitsOnTree + 1 end,
+		getObjectIndex = function() return hitsOnTree >= 7 and -1 or 3 end,
+		getHealth = function() return 100 - hitsOnTree end,
+	}
+	local ct = inst(ISChopTreeAction, { character = p, axe = axe, tree = tree })
+	ct.forceComplete = function() end
+	local ok, err = pcall(function() ct:animEvent("ChopTree") end)
+	check("tree x20: one event ran", ok, tostring(err))
+	check("tree x20: hits until down (7)", hitsOnTree == 7, hitsOnTree)
+	hitsOnTree = -100 -- standing for a while
+	local before = hitsOnTree
+	setActionMultiplier(1)
+	pcall(function() ct:animEvent("ChopTree") end)
+	check("tree x1: one hit per event", hitsOnTree - before == 1, hitsOnTree - before)
+	setActionMultiplier(20)
+	inv:Remove(axe)
+
+	-- vehicle washing: the accumulator gets m frames' worth
+	local wv = inst(ISWashVehicle, { character = p, accumulator = 0, id = 0,
+		vehicle = { getBloodIntensity = function() return 0 end } })
+	wv.forceComplete = function() end
+	local mult = getGameTime():getMultiplier()
+	wv:updateWashing()
+	near("wash: accumulator + multiplier x 19 before the original", wv.accumulator, mult * 19, 0.02)
+
+	-- book you cannot learn from: pageTimer gets m frames' worth
+	local book = inv:AddItem("Base.BookCarpentry5")
+	local rb = ISReadABook:new(p, book)
+	rb:adjustMaxTime(rb.maxTime)
+	rb.forceStop = function() end
+	rb.getJobDelta = function() return 0 end -- no Java action behind this one (not queued)
+	rb.pageTimer = 0
+	ok, err = pcall(function() rb:update() end)
+	check("book: update ran", ok, tostring(err))
+	near("book: pageTimer = 20 frames' worth", rb.pageTimer, 20 * getGameTime():getMultiplier(), 0.05)
+	inv:Remove(book)
+
+	-- fish pickup: added at complete when the update never got there
+	local rod = inv:AddItem("Base.FishingRod")
+	local fish = instanceItem("Base.LargemouthBass")
+	local pf = ISPickupFishAction:new(p, rod, fish)
+	pf:complete()
+	check("fish: added at complete", inv:contains(fish))
+	local fish2 = instanceItem("Base.LargemouthBass")
+	local pf2 = ISPickupFishAction:new(p, rod, fish2)
+	pf2.fishInInv = true
+	pf2:complete()
+	check("fish: not added twice", not inv:contains(fish2))
+	inv:Remove(fish)
+	inv:Remove(rod)
+
+	-- pouring drainables together: finished at complete
+	local tapeA = inv:AddItem("Base.DuctTape")
+	local tapeB = inv:AddItem("Base.DuctTape")
+	tapeA:setUsedDelta(0.5)
+	tapeB:setUsedDelta(0.25)
+	local cd = ISConsolidateDrainable:new(p, tapeA, tapeB, nil)
+	local intoTarget = cd.intoTarget
+	cd:complete()
+	near("pour: into item at its target", tapeB:getCurrentUsesFloat(), intoTarget, 0.02)
+	removeAll("Base.DuctTape")
+
+	check("clock: catch-up wrapped on 7 classes", #A.CLOCK_TYPES == 7 and ISShearAnimal._ASM_w_clockUpdate == true
+		and ISAddWaterToTrough._ASM_w_clockPerform == true)
+	setActionMultiplier(20)
+end
+
+-- soaked as vanilla does it (Challenge/AReallyCDDAy.lua:76): every body part, then the stat; a step of its own,
+-- some frames before the towel run
+function T.wetMe()
+	local p = getPlayer()
+	-- god mode keeps the character dry: off for the towel runs (the harness still keeps invisible, ghost and
+	-- zombies-don't-attack on every tick)
+	p:setGodMod(false)
+	local parts = p:getBodyDamage():getBodyParts()
+	local mx = CharacterStat.WETNESS:getMaximumValue()
+	for i = 0, parts:size() - 1 do parts:get(i):setWetness(mx) end
+	p:getStats():set(CharacterStat.WETNESS, mx)
+end
+
+-- Towel: n uses; Hutch floor: dirt cleaned. kind "dry" or "hutch"; fixOff runs without the clock catch-up.
+function T.otherStart(kind, m, fixOff)
+	protect(true)
+	local p = getPlayer()
+	if kind == "dry" then p:setGodMod(false) end
+	local inv = p:getInventory()
+	setActionMultiplier(m)
+	ActionSpeedMultiplierLua.clockFixOff = fixOff and true or nil
+	T.otherRuns = T.otherRuns or {}
+	local key = kind .. m .. (fixOff and "off" or "")
+	local run = { kind = kind, m = m, start = getTimestampMs() }
+	T.otherRuns[key] = run
+	local a
+	if kind == "dry" then
+		removeAll("Base.BathTowel")
+		local towel = inv:AddItem("Base.BathTowel")
+		-- wetted by T.wetMe() at least a few frames before (used in the same frame, one towel use took the stat to 0)
+		run.wetBefore = p:getStats():get(CharacterStat.WETNESS)
+		run.usesBefore = towel:getCurrentUsesFloat()
+		run.towel = towel
+		a = ISDryMyself:new(p, towel)
+	else
+		local hutch = eggHutch()
+		hutch:setHutchDirt(10)
+		waterBucket()
+		run.hutch = hutch
+		run.dirtBefore = hutch:getHutchDirt()
+		a = ISHutchCleanFloor:new(p, hutch, T.waterItem, nil, nil)
+	end
+	ISTimedActionQueue.add(a)
+	run.ticks = 0
+	if kind == "dry" then p:setGodMod(false) end
+	T.otherWatch = function()
+		protect(true)
+		if kind == "dry" then p:setGodMod(false) end
+		local q = ISTimedActionQueue.getTimedActionQueue(p)
+		if kind == "dry" and run.ticks < 8 and not run.ended then
+			run.ticks = run.ticks + 1
+			log("dry tick", run.ticks, "wet", p:getStats():get(CharacterStat.WETNESS), "uses", run.towel:getCurrentUsesFloat(),
+				"in inv", tostring(inv:contains(run.towel)), "queue", q and q.queue and #q.queue)
+		end
+		if not run.ended and (not q or not q.queue or #q.queue == 0) then run.ended = getTimestampMs() end
+	end
+	log("other queued", key)
+end
+
+function T.otherCheck(kind, m, fixOff)
+	T.otherWatch = nil
+	ActionSpeedMultiplierLua.clockFixOff = nil
+	local key = kind .. m .. (fixOff and "off" or "")
+	local run = T.otherRuns and T.otherRuns[key]
+	if not run then check("other run " .. key .. " started", false) return end
+	check(key .. ": action ended", run.ended ~= nil)
+	run.ms = run.ended and (run.ended - run.start)
+	if kind == "dry" then
+		run.used = run.usesBefore - run.towel:getCurrentUsesFloat()
+		run.wetAfter = getPlayer():getStats():get(CharacterStat.WETNESS)
+		log(key, "ms", run.ms, "towel used", run.used, "wetness", run.wetBefore, "->", run.wetAfter)
+		removeAll("Base.BathTowel")
+	else
+		run.dirtAfter = run.hutch:getHutchDirt()
+		log(key, "ms", run.ms, "dirt", run.dirtBefore, "->", run.dirtAfter)
+		if not fixOff then check(key .. ": floor clean (dirt 0)", run.dirtAfter == 0, run.dirtAfter) end
+		run.hutch:setHutchDirt(0)
+		removeAll("Base.Bucket")
+	end
+	setActionMultiplier(20)
+end
+
+function T.otherCompare(kind, minRatio)
+	local slow, fast = T.otherRuns and T.otherRuns[kind .. 1], T.otherRuns and T.otherRuns[kind .. 20]
+	if not (slow and fast and slow.ms and fast.ms) then check(kind .. ": both runs ended", false) return end
+	local ratio = slow.ms / math.max(1, fast.ms)
+	log(kind, "real time ratio m=1 / m=20", ratio)
+	check(kind .. ": m=20 at least " .. minRatio .. "x faster", ratio >= minRatio, ratio)
+	if kind == "dry" then
+		check("dry: m=20 uses the towel as much as m=1 (+-0.1)", math.abs(fast.used - slow.used) <= 0.1001, slow.used .. " vs " .. fast.used)
+	end
+	local off = T.otherRuns[kind .. "20off"]
+	if kind == "hutch" and off then
+		log("hutch without the clock fix: dirt left", off.dirtAfter)
+	end
+end
+
+function T.otherCleanup()
+	T.otherWatch = nil
+	ActionSpeedMultiplierLua.clockFixOff = nil
+	ISTimedActionQueue.clear(getPlayer())
+	removeAll("Base.BathTowel")
+	removeAll("Base.Bucket")
+	if T.hutch and T.realHutch then pcall(function() T.hutch:removeHutch() end) end
+	T.hutch, T.nest, T.realHutch = nil, nil, nil
+	setActionMultiplier(20)
+	protect(false)
+	check("other: protection off", not getPlayer():isGodMod())
+end
+
+Events.OnTick.Add(function()
+	if T.otherWatch then
+		local ok, err = pcall(T.otherWatch)
+		if not ok then log("other watch failed", err); T.otherWatch = nil end
+	end
+end)
+
 function T.summary()
 	log("summary pass", T.pass, "fail", T.fail)
 end

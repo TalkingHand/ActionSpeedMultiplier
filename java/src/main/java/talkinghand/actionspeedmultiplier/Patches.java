@@ -19,4 +19,17 @@ public final class Patches {
             ret = Speed.duration(ret, self);
         }
     }
+
+    /**
+     * Building in multiplayer (ISBuildAction, also the build menu's ISBuildIsoEntity): the client's time is -1 and
+     * the server times the build itself in Java (BuildAction.getDuration: (200 - Woodwork * 5, 150 for graves,
+     * - 50 Handy) * 20 ms), never through Lua adjustMaxTime. Divided by ActionSpeed like every other action.
+     */
+    @Patch(className = "zombie.core.BuildAction", methodName = "getDuration")
+    public static class BuildDuration {
+        @Patch.OnExit
+        public static void exit(@Patch.Return(readOnly = false) float ret) {
+            ret = Speed.buildDuration(ret);
+        }
+    }
 }

@@ -6,6 +6,8 @@ import java.util.List;
 
 import me.zed_0xff.zombie_buddy.Exposer;
 import zombie.characters.IsoPlayer;
+import se.krka.kahlua.vm.KahluaTable;
+import zombie.core.BuildAction;
 import zombie.core.Transaction;
 import zombie.inventory.InventoryItem;
 import zombie.inventory.ItemContainer;
@@ -71,6 +73,30 @@ public class LuaApi {
         } finally {
             Speed.bypass = wasBypass;
             Speed.noDivide = wasNoDivide;
+        }
+    }
+    public static double buildApplied() {
+        return Speed.buildApplied;
+    }
+
+    /**
+     * The duration (ms) a server would give a build (BuildAction.getDuration, patched). item: the build object
+     * (a Lua table whose metatable has Type, like ISWoodenWall). vanilla=true reads it with the patch bypassed.
+     * -1 on failure.
+     */
+    public static double buildDuration(Object player, Object item, boolean vanilla) {
+        boolean wasBypass = Speed.bypass;
+        Speed.bypass = vanilla;
+        try {
+            IsoPlayer p = (IsoPlayer) player;
+            BuildAction a = new BuildAction();
+            a.set(p, p.getX(), p.getY(), p.getZ(), false, "", (KahluaTable) item);
+            return a.getDuration();
+        } catch (RuntimeException e) {
+            System.out.println("[ActionSpeedMultiplier] buildDuration failed: " + e);
+            return -1.0;
+        } finally {
+            Speed.bypass = wasBypass;
         }
     }
 }

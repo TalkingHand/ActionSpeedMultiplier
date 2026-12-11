@@ -31,11 +31,14 @@ end
 -- one dirt patch every timePerX ticks). Those clocks are scaled once with maxTime, or the action ends
 -- before its work is done. On a server the same clock sets the period of serverStart's
 -- emulateAnimEvent (timePerX * 20 ms), which does the work there.
+-- ISDryMyself (towel) uses one charge every useDelay real ms (set in new from the undivided time): the same
+-- kind of clock under another name (1.3.2; before, a towel dried 1/m as much).
 local function scaleOwnClocks(action, m)
 	if action._ASM_clocksScaled then return end
 	action._ASM_clocksScaled = true
+	action._ASM_m = m
 	for k, v in pairs(action) do
-		if type(k) == "string" and type(v) == "number" and v > 0 and k:sub(1, 7) == "timePer" then
+		if type(k) == "string" and type(v) == "number" and v > 0 and (k:sub(1, 7) == "timePer" or k == "useDelay") then
 			action[k] = v / m
 		end
 	end
@@ -62,6 +65,8 @@ function ISBaseTimedAction:adjustMaxTime(maxTime)
 	local m = ASM.actionMultiplier()
 	if m == 1 then return t end
 	scaleOwnClocks(self, m)
+	-- the divided time before the game keeps it as an int (ActionSpeedMultiplier_Actions.lua tops up clock work)
+	self._ASM_fullTime = t / m
 	return math.max(1, t / m)
 end
 
@@ -152,5 +157,62 @@ Events.OnGameStart.Add(wrapHutchGrabEgg)
 if Events.OnServerStarted then Events.OnServerStarted.Add(wrapHutchGrabEgg) end
 ASM.takeDueEggs = takeDueEggs
 
+-- Reloading has no fixed time (getDuration -1), so adjustMaxTime has nothing to divide. The animation runs
+-- until its loadFinished / rackingFinished / unloadFinished event at the speed of the character variable
+-- ReloadSpeed (m_SpeedScale of the Load*.xml, InsertBullets.xml and RemoveBullets.xml AnimSets; Rack*.xml and
+-- Unload*.xml extend Load*.xml and inherit it), and on a server serverStart times the emulated events by
+-- ISReloadWeaponAction.getReloadTime = base ms / ReloadSpeed. Each of these actions sets ReloadSpeed afresh in
+-- initVars (start, serverStart) through ISReloadWeaponAction.setReloadSpeed, so it is multiplied right after.
+-- Racking is one of them: it follows a reload from empty, and also comes after every shot of a pump shotgun or
+-- bolt-action rifle (OnPlayerAttackFinished, isRackAfterShoot).
+local RELOAD_TYPES = { "ISReloadWeaponAction", "ISInsertMagazine", "ISLoadBulletsInMagazine", "ISUnloadBulletsFromMagazine",
+	"ISRackFirearm", "ISEjectMagazine", "ISUnloadBulletsFromFirearm" }
+
+local function scaleReloadSpeed(character)
+	local m = ASM.actionMultiplier()
+	if m == 1 or not character then return end
+	character:setVariable("ReloadSpeed", character:getVariableFloat("ReloadSpeed", 1.0) * m)
+end
+
+-- Loading bullets into a magazine (and taking them out) loads one per animation loop: vanilla clears
+-- loadedThisLoop when its own loop clock (UpdateLoadBulletsTime, % 1.0) wraps. Sped up, one frame can
+-- cover a whole loop or more (step >= 1 at 30 fps and 20x), the clock lands past where it was, the wrap is
+-- missed and no bullet ever loads again. Clear the flag whenever the step crossed 1.0.
+local function wrapLoopClock(cls, flag)
+	local original = cls.updateLoadingTime
+	if not original then return end
+	function cls:updateLoadingTime(...)
+		local before = tonumber(self.updateLoadBulletsTime) or 0
+		local step = self.character:getAnimationTimeDelta() * self.character:getVariableFloat("ReloadSpeed", 1.0)
+		local r = original(self, ...)
+		if before + step >= 1.0 then self[flag] = false end
+		return r
+	end
+end
+
+local function wrapReload()
+	for _, name in ipairs(RELOAD_TYPES) do
+		local cls = _G[name]
+		if cls and not cls._ASM_reloadWrapped and cls.initVars then
+			cls._ASM_reloadWrapped = true
+			local originalInitVars = cls.initVars
+			function cls:initVars(...)
+				local r = originalInitVars(self, ...)
+				scaleReloadSpeed(self.character)
+				return r
+			end
+			if name == "ISLoadBulletsInMagazine" then wrapLoopClock(cls, "loadedThisLoop") end
+			if name == "ISUnloadBulletsFromMagazine" then wrapLoopClock(cls, "unloadedThisLoop") end
+		end
+	end
+end
+
+for _, name in ipairs(RELOAD_TYPES) do pcall(require, "TimedActions/" .. name) end
+wrapReload()
+Events.OnGameStart.Add(wrapReload)
+if Events.OnServerStarted then Events.OnServerStarted.Add(wrapReload) end
+ASM.RELOAD_TYPES = RELOAD_TYPES
+
 ActionSpeedMultiplierLua = ASM
-print("[ActionSpeedMultiplier] ISBaseTimedAction.adjustMaxTime wrapped, ISHutchGrabEgg update/perform wrapped: " .. tostring(ISHutchGrabEgg ~= nil and ISHutchGrabEgg._ASM_wrapped == true))
+print("[ActionSpeedMultiplier] ISBaseTimedAction.adjustMaxTime wrapped, ISHutchGrabEgg update/perform wrapped: " .. tostring(ISHutchGrabEgg ~= nil and ISHutchGrabEgg._ASM_wrapped == true)
+	.. ", reload initVars wrapped: " .. tostring(ISReloadWeaponAction ~= nil and ISReloadWeaponAction._ASM_reloadWrapped == true))

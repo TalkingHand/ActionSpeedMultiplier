@@ -58,6 +58,32 @@ public final class Speed {
             : DEFAULT_MULTIPLIER;
     }
 
+    /** ActionSpeed (timed actions), as the Lua side reads it from SandboxVars. */
+    public static double actionMultiplier() {
+        return SandboxOptions.instance.getOptionByName("ActionSpeedMultiplier.ActionSpeed") instanceof SandboxOptions.DoubleSandboxOption option
+            ? option.getValue()
+            : DEFAULT_MULTIPLIER;
+    }
+
+    /** How many times the BuildAction patch changed a duration. */
+    public static long buildApplied;
+
+    /**
+     * BuildAction.getDuration returns milliseconds (maxTime * 20). As the Lua adjustMaxTime does for ticks: one tick
+     * (20 ms) or less stays (instant builds), longer times are divided but not below one tick.
+     */
+    public static float buildDuration(float vanilla) {
+        if (bypass || vanilla <= 20.0F) {
+            return vanilla;
+        }
+        double m = actionMultiplier();
+        if (!(m > 0.0) || m == 1.0) {
+            return vanilla;
+        }
+        buildApplied++;
+        return (float) Math.max(20.0, vanilla / m);
+    }
+
     public static int bulkSize() {
         return SandboxOptions.instance.getOptionByName("ActionSpeedMultiplier.BulkTransferSize") instanceof SandboxOptions.IntegerSandboxOption option
             ? option.getValue()
